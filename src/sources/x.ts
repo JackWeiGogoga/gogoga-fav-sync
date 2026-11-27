@@ -254,6 +254,8 @@ export interface XFetchOptions {
   incremental: boolean;
   /** 判断某条书签是否已经同步过。 */
   isKnown(id: string): boolean;
+  /** 翻到底了（拿到的是完整书签列表）就把 complete 置 true；取消书签的判定靠它 */
+  done?: { complete: boolean };
 }
 
 /** 拉取书签，按游标翻页直到没有新内容或达到页数上限。 */
@@ -326,7 +328,10 @@ export async function fetchX(
     if (opts?.incremental && items.length > 0 && unseen === 0) break;
 
     // 没有新增或没有游标即到底
-    if (added === 0 || !next || next === cursor) break;
+    if (added === 0 || !next || next === cursor) {
+      if (opts?.done) opts.done.complete = true;
+      break;
+    }
     cursor = next;
     await sleep(settings.requestDelayMs);
   }

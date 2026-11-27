@@ -24,6 +24,8 @@ export interface FolderMark {
   mark: number;
   /** 上次同步时该收藏夹的条目数，用于整夹跳过。 */
   count: number;
+  /** 这一夹现有的全部条目 id（取消收藏的判定靠它；整夹跳过时沿用）。 */
+  ids?: string[];
 }
 
 /** 增量同步水位：记录上次同步到哪儿，下次据此提前收手。 */
@@ -59,7 +61,8 @@ export class IndexStore {
       if (await this.app.vault.adapter.exists(path)) {
         const raw = await this.app.vault.adapter.read(path);
         const parsed = JSON.parse(raw) as Partial<IndexData>;
-        if (parsed?.entries) this.data = { version: 1, entries: parsed.entries };
+        // state（增量水位）也要读回来：以前只读 entries，重启 Obsidian 后增量就失效了
+        if (parsed?.entries) this.data = { version: 1, entries: parsed.entries, ...(parsed.state ? { state: parsed.state } : {}) };
       }
     } catch {
       // 索引损坏不该阻塞插件启动，重建即可
@@ -118,6 +121,14 @@ export class IndexStore {
     this.data.entries[key] = existing
       ? { ...existing, firstSeenAt: iso }
       : { path: "", syncedAt: new Date().toISOString(), firstSeenAt: iso };
+  }
+
+  /** 某个平台的全部条目：[id, 条目]（多收藏夹副本的 id 带 #序号） */
+  list(platform: Platform): [string, IndexEntry][] {
+    const prefix = `${platform}:`;
+    return Object.entries(this.data.entries)
+      .filter(([k]) => k.startsWith(prefix))
+      .map(([k, v]) => [k.slice(prefix.length), v]);
   }
 
   delete(platform: Platform, id: string): void {

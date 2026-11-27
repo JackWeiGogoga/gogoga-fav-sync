@@ -20,6 +20,13 @@ import { fetchX } from "../sources/x";
 import { normalizeCookieInput } from "./util";
 import { t } from "../i18n";
 
+/** 机器区之后、除了「我的笔记」标题以外还有没有用户自己写的东西 */
+export function hasUserNotes(text: string): boolean {
+  const end = text.indexOf("<!-- fav-sync:end -->");
+  const tail = end === -1 ? text : text.slice(end + "<!-- fav-sync:end -->".length);
+  return tail.replace(`## ${USER_SECTION}`, "").trim().length > 0;
+}
+
 /** 写进笔记的用户区标题。属于笔记数据而非界面文案，不随语言变化，否则已有笔记的结构会变。 */
 const USER_SECTION = "我的笔记";
 
@@ -45,6 +52,9 @@ export class SyncService {
     const state = this.index.getState();
 
     let items: CollectItem[] = [];
+    /** 现在还在收藏里的全部 id；拿不全就是 null，这次不删取消收藏的 */
+    let present: Set<string> | null = null;
+    let keepIfOnly: string | null = null;
     try {
       if (platform === "bilibili") {
         const cookie = normalizeCookieInput(settings.bilibili.cookie);
@@ -57,11 +67,18 @@ export class SyncService {
         report.requests = res.requests;
         report.skippedGroups = res.skippedFolders;
         this.index.setState({ ...state, bilibili: { folders: res.watermarks } });
+        present = res.present;
+        // 稍后再看只拿到第一页时，只在稍后再看里的笔记不动
+        if (res.watchLaterPartial) keepIfOnly = settings.bilibili.watchLaterName;
       } else {
+        // X 书签不多，每次都翻到底：这样才知道哪些取消了书签（几十条也就一两次请求）
+        const done = { complete: false };
         items = await fetchX(obsidianHttp, settings.x, onProgress, {
-          incremental,
+          incremental: false,
           isKnown: (id) => this.index.has("x", id),
+          done,
         });
+        if (done.complete) present = new Set(items.map((x) => x.id));
       }
     } catch (err) {
       report.errors.push(err instanceof Error ? err.message : String(err));
@@ -75,6 +92,7 @@ export class SyncService {
     if (platform === "x") this.assignFirstSeen(items, full);
     const org: OrganizeSettings = platform === "bilibili" ? settings.bilibili : settings.x;
     await this.writeItems(items, org, settings, report, onProgress);
+    if (present) await this.dropUnfavorited(platform, present, keepIfOnly, report, full);
 
     report.finishedAt = new Date().toISOString();
     await this.index.save();
@@ -160,6 +178,11 @@ export class SyncService {
     for (let i = 0; i < ordered.length; i += 1) {
       const item = ordered[i];
       if (!item) continue;
+      // 已失效（被删、私密、下架）的不进库：没有就不建，已有的移到回收站（自己写过笔记的留着）
+      if (item.status === "invalid") {
+        await this.dropInvalid(item, targetsFor(item, org, settings.rootFolder).length, report);
+        continue;
+      }
       if (i % 20 === 0) {
         onProgress?.({ phase: "write", message: t("progress.writing"), current: i, total: ordered.length });
       }
@@ -173,18 +196,29 @@ export class SyncService {
         try {
           const tags = tagsFor(item, org, target.folder);
 
-          // 同名冲突：本次已被别的条目占用就加 id 短后缀，避免一篇覆盖另一篇
+          const known = this.index.get(item.platform, indexId);
+
+          // 同名冲突（典型：B 站把失效视频都叫「已失效视频」）：这个文件名本次已被别的条目占了，
+          // 或者盘上已有一篇属于别的条目（frontmatter 的 id 不同、或根本不是本插件的笔记），就加 id 后缀。
+          // 只看本次占用不够：各次同步的顺序会变，会撞上上一次留在盘上的同名笔记——改名报
+          // 「Destination file already exists」，或者更糟，把别人的笔记当成自己的覆盖掉
+          const taken = (path: string): boolean => {
+            const c = claimed.get(path);
+            if (c !== undefined) return c !== indexId;
+            if (known?.path === path) return false;
+            const f = this.app.vault.getFileByPath(path);
+            if (!f) return false;
+            const fmId = this.app.metadataCache.getFileCache(f)?.frontmatter?.id;
+            return fmId === undefined || String(fmId) !== item.id;
+          };
           let targetPath = target.path;
-          const owner = claimed.get(targetPath);
-          if (owner !== undefined && owner !== indexId) {
-            targetPath = targetPath.replace(/\.md$/, ` (${item.id.slice(-6)}).md`);
-          }
+          if (taken(targetPath)) targetPath = target.path.replace(/\.md$/, ` (${item.id.slice(-6)}).md`);
+          if (taken(targetPath)) targetPath = target.path.replace(/\.md$/, ` (${item.id}).md`);
           claimed.set(targetPath, indexId);
 
-          const known = this.index.get(item.platform, indexId);
           const existingFile = known ? this.app.vault.getFileByPath(known.path) : null;
 
-          if (existingFile && known && known.path !== targetPath) {
+          if (existingFile && known && known.path !== targetPath && !this.app.vault.getFileByPath(targetPath)) {
             // 目录规则或收藏夹变了 → 移动到新位置，保持一条笔记
             await this.ensureFolder(target.dir);
             await this.app.fileManager.renameFile(existingFile, targetPath);
@@ -217,6 +251,59 @@ export class SyncService {
           if (report.errors.length < 10) report.errors.push(t("error.itemFailed", { title: item.title, error: msg }));
         }
       }
+    }
+  }
+
+  /**
+   * 已失效的条目：平台只剩个占位标题（B 站叫「已失效视频」）、看不了，留在库里没用。
+   * 它的笔记（含多收藏夹的副本）移到回收站、从索引里去掉；用户在「我的笔记」下写过东西的不删，只是不再更新
+   */
+  private async dropInvalid(item: CollectItem, copies: number, report: SyncReport): Promise<void> {
+    for (let ti = 0; ti < Math.max(1, copies); ti += 1) {
+      const indexId = ti === 0 ? item.id : `${item.id}#${ti}`;
+      const known = this.index.get(item.platform, indexId);
+      const file = known ? this.app.vault.getFileByPath(known.path) : null;
+      if (file) {
+        const text = await this.app.vault.read(file);
+        if (hasUserNotes(text)) {
+          report.skipped += 1;
+          continue;
+        }
+        await this.app.fileManager.trashFile(file);
+        report.removed += 1;
+      }
+      if (known) this.index.delete(item.platform, indexId);
+    }
+  }
+
+  /**
+   * 取消收藏的：索引里有、但现在的收藏里已经没有的条目，笔记移到回收站、索引去掉。
+   * 「我的笔记」下写过东西的留着。present 必须是完整的收藏列表，拿不全时调用方不会走到这里
+   */
+  private async dropUnfavorited(platform: Platform, present: Set<string>, keepIfOnly: string | null, report: SyncReport, full: boolean): Promise<void> {
+    // 防呆：一个都没拿到、或者一次要删掉三成以上，多半是接口出了问题，宁可不删（用户手动点「全量同步」时放行）
+    if (present.size === 0) return;
+    const all = this.index.list(platform).filter(([, e]) => e.path);
+    const gone = all.filter(([indexId]) => !present.has(indexId.split("#")[0] ?? indexId));
+    if (!full && gone.length >= 20 && gone.length > all.length * 0.3) {
+      report.errors.push(t("error.tooManyRemovals", { n: gone.length, total: all.length }));
+      return;
+    }
+    for (const [indexId, entry] of this.index.list(platform)) {
+      const id = indexId.split("#")[0] ?? indexId;
+      if (present.has(id)) continue;
+      const file = entry.path ? this.app.vault.getFileByPath(entry.path) : null;
+      if (file) {
+        if (keepIfOnly) {
+          const folders = this.app.metadataCache.getFileCache(file)?.frontmatter?.folders;
+          if (Array.isArray(folders) && folders.length === 1 && folders[0] === keepIfOnly) continue;
+        }
+        const text = await this.app.vault.read(file);
+        if (hasUserNotes(text)) continue;
+        await this.app.fileManager.trashFile(file);
+        report.removed += 1;
+      }
+      this.index.delete(platform, indexId);
     }
   }
 

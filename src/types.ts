@@ -74,6 +74,8 @@ export interface SyncReport {
   updated: number;
   skipped: number;
   failed: number;
+  /** 已失效的条目删掉的笔记数（移到回收站）。 */
+  removed: number;
   /** 本次实际发出的网络请求数，用来观察增量是否生效。 */
   requests: number;
   /** 因未发生变化而整组跳过的数量（B 站的收藏夹）。 */
@@ -91,6 +93,7 @@ export function emptyReport(platform: Platform): SyncReport {
     updated: 0,
     skipped: 0,
     failed: 0,
+    removed: 0,
     requests: 0,
     skippedGroups: 0,
     errors: [],

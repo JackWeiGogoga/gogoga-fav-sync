@@ -20,6 +20,8 @@ const UA =
 const NAV_URL = "https://api.bilibili.com/x/web-interface/nav";
 const FOLDERS_URL = "https://api.bilibili.com/x/v3/fav/folder/created/list-all";
 const FAV_LIST_URL = "https://api.bilibili.com/x/v3/fav/resource/list";
+/** 收藏夹里全部条目的 id（不分页、不带详情） */
+const FAV_IDS_URL = "https://api.bilibili.com/x/v3/fav/resource/ids";
 const WATCH_LATER_URL = "https://api.bilibili.com/x/v2/medialist/watch/later/list";
 
 interface BiliFolder {
@@ -163,6 +165,13 @@ export interface BilibiliFetchResult {
   requests: number;
   /** 因条目数未变而整夹跳过的数量。 */
   skippedFolders: number;
+  /**
+   * 现在还在收藏里的全部 id（各收藏夹 + 稍后再看）。拿不全时为 null——
+   * 调用方据此删掉取消收藏的笔记，所以宁可不给也不能给少
+   */
+  present: Set<string> | null;
+  /** 稍后再看只取了第一页（满 50 条）：只在稍后再看里的条目不能据此判定为已移除 */
+  watchLaterPartial: boolean;
 }
 
 export interface BilibiliFetchOptions {
@@ -204,6 +213,9 @@ export async function fetchBilibili(
 
   const merged = new Map<string, CollectItem>();
   const usedFolders: string[] = [];
+  // 设了收藏夹白名单 / 黑名单时不判定取消收藏：被排除的收藏夹里的条目会被误当成取消了
+  let present: Set<string> | null = allow.length === 0 && block.length === 0 ? new Set<string>() : null;
+  let watchLaterPartial = false;
 
   for (let fi = 0; fi < folders.length; fi += 1) {
     const folder = folders[fi];
@@ -223,6 +235,8 @@ export async function fetchBilibili(
     // 代价：同时增删各一条会数量不变而被漏掉，用「全量同步」可兜底。
     if (incremental && prev && prev.count === folder.media_count && mark > 0) {
       skippedFolders += 1;
+      if (present && prev.ids) for (const id of prev.ids) present.add(id);
+      else present = null; // 升级前存的水位没有 id 表，这次判定不了
       continue;
     }
 
@@ -275,10 +289,24 @@ export async function fetchBilibili(
       await sleep(settings.requestDelayMs);
     }
 
+    // 这一夹现有的全部 id：一个轻量接口一次拿全，取消收藏靠它判定
+    let ids: string[] | undefined;
+    try {
+      const res = await http.get(FAV_IDS_URL, { params: { media_id: String(folder.id), platform: "web" }, headers: headers(cookie) });
+      requests += 1;
+      const json = parseBili<Array<{ bvid?: string; bv_id?: string; type?: number }>>(res, t("progress.folder", { name: folder.title }));
+      if (json.code === 0 && Array.isArray(json.data)) ids = json.data.map((x) => x.bvid ?? x.bv_id ?? "").filter(Boolean);
+    } catch {
+      ids = undefined;
+    }
+    if (present && ids) for (const id of ids) present.add(id);
+    else present = null;
+
     watermarks[String(folder.id)] = {
       mark: folderNewest,
       // 没处理干净就存 -1，保证下次一定重扫这一夹
       count: complete ? (folder.media_count ?? 0) : -1,
+      ...(ids ? { ids } : {}),
     };
     await sleep(settings.requestDelayMs);
   }
@@ -291,19 +319,25 @@ export async function fetchBilibili(
       requests += 1;
       const json = parseBili<{ list?: Array<BiliMedia & { pic?: string; add_at?: number }> }>(res, t("progress.watchLater"));
       if (json.code === 0) {
-        for (const m of json.data?.list ?? []) {
+        const list = json.data?.list ?? [];
+        watchLaterPartial = list.length >= 50;
+        for (const m of list) {
           const item = mediaToItem(
             { ...m, cover: m.cover ?? m.pic, fav_time: m.fav_time ?? m.add_at },
             settings.watchLaterName,
           );
-          if (item) mergeItem(merged, item);
+          if (item) {
+            mergeItem(merged, item);
+            present?.add(item.id);
+          }
         }
         usedFolders.push(settings.watchLaterName);
-      }
+      } else watchLaterPartial = true;
     } catch {
-      // 稍后再看不可用不影响主流程
+      // 稍后再看不可用不影响主流程；只是不知道哪些还在稍后再看里——只在稍后再看里的笔记这次不动
+      watchLaterPartial = true;
     }
   }
 
-  return { items: [...merged.values()], folderNames: usedFolders, watermarks, requests, skippedFolders };
+  return { items: [...merged.values()], folderNames: usedFolders, watermarks, requests, skippedFolders, present, watchLaterPartial };
 }

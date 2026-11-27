@@ -171,6 +171,7 @@ const en = {
   // 错误信息
   "error.noCookie": "Fill in the Cookie first",
   "error.noBilibiliCookie": "Bilibili Cookie is not set",
+  "error.tooManyRemovals": "{n} of {total} notes are no longer in your favorites — too many to be safe, so none were removed. If that is right, run “Full sync” from the command palette.",
   "error.itemFailed": "{title}: {error}",
   "error.http.invalidJson": "Response is not valid JSON (HTTP {status}): {body}",
   "error.bili.htmlResponse":
@@ -349,6 +350,7 @@ const zh: Record<Key, string> = {
 
   "error.noCookie": "请先填写 Cookie",
   "error.noBilibiliCookie": "尚未填写 B 站 Cookie",
+  "error.tooManyRemovals": "收藏里少了 {n} 条（共 {total} 条），一次删这么多不太对劲，这次没删。确认确实取消了，在命令面板跑「全量同步」。",
   "error.itemFailed": "{title}：{error}",
   "error.http.invalidJson": "响应不是合法 JSON（HTTP {status}）：{body}",
   "error.bili.htmlResponse":
